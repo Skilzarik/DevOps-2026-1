@@ -21,10 +21,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:${PATH}"
 
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --system --gid 10001 app \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app
 
 COPY --from=builder /opt/venv /opt/venv
+
+# Установщик пакетов в рабочем образе не нужен: убираем pip вместе с вендорными библиотеками
+# (msgpack, urllib3, setuptools), в которых сканер образа находит уязвимости. Приложение pip не использует.
+RUN python -m pip uninstall -y pip \
+ && /usr/local/bin/python -m pip uninstall -y pip setuptools wheel \
+ && rm -f /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.13
 
 # Приложение раздаёт интерфейс из ../frontend относительно рабочего каталога
 WORKDIR /app/backend
@@ -34,6 +44,12 @@ COPY backend/alembic.ini ./alembic.ini
 COPY frontend /app/frontend
 # Код принадлежит root и доступен только на чтение: приложение не может его изменить
 RUN chmod -R a+rX /app
+
+# Версия и коммит сборки: приложение показывает их на адресе /version
+ARG APP_VERSION=dev
+ARG GIT_SHA=unknown
+ENV APP_VERSION=$APP_VERSION \
+    GIT_SHA=$GIT_SHA
 
 USER 10001:10001
 EXPOSE 8000

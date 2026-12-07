@@ -100,3 +100,87 @@ container-restore: ## Восстановить БД в текущем окруж
 container-restore-new: ## Восстановить БД в НОВЫЙ volume: make container-restore-new FILE=backups/x.dump
 	@test -n "$(FILE)" || { echo "Укажите файл: make container-restore-new FILE=backups/<файл>.dump"; exit 2; }
 	bash scripts/container_restore.sh --new-volume "$(FILE)"
+
+# ---------- Лаб. 5: команды, которые выполняет CI (те же, что и локально) ----------
+GIT_SHA ?= $(shell git rev-parse HEAD 2>/dev/null)
+REPO_URL ?= https://github.com/$(if $(GITHUB_REPOSITORY),$(GITHUB_REPOSITORY),Rom4nRoot/DevOps-2026-1)
+APP_VERSION ?= dev
+GITLEAKS_IMAGE ?= zricethezav/gitleaks:v8.21.2
+TRIVY_IMAGE ?= aquasec/trivy:0.58.1
+
+deps: ## Создать backend/venv и поставить зависимости (без настройки БД)
+	[ -x $(VBIN)/python ] || $(PYTHON) -m venv $(BACKEND)/venv
+	$(VBIN)/pip install -q -r $(BACKEND)/requirements-dev.txt
+
+backup-check: ## Резервная копия, повреждение данных и восстановление (на тестовой БД)
+	$(WITH_TEST_ENV) cd $(BACKEND) && venv/bin/pytest tests/test_backup_restore.py --no-cov
+
+audit: ## Проверка зависимостей на известные уязвимости (pip-audit)
+	mkdir -p $(BACKEND)/reports
+	set -o pipefail; cd $(BACKEND) && venv/bin/pip-audit -r requirements.txt --no-deps --disable-pip --progress-spinner off 2>&1 | tee reports/pip-audit.txt
+
+secrets: ## Поиск секретов в файлах проекта (gitleaks в Docker)
+	mkdir -p $(BACKEND)/reports
+	docker run --rm -v "$(CURDIR):/repo" -w /repo $(GITLEAKS_IMAGE) detect --source /repo --no-git --redact -v --config /repo/.gitleaks.toml --report-format json --report-path /repo/backend/reports/gitleaks.json
+
+image: ## Собрать образ приложения с тегом APP_VERSION (в CI: sha-<commit>)
+	docker build -t music-store:$(APP_VERSION) --build-arg APP_VERSION=$(APP_VERSION) --build-arg GIT_SHA=$(GIT_SHA) --label org.opencontainers.image.revision=$(GIT_SHA) --label org.opencontainers.image.source=$(REPO_URL) .
+
+image-scan: ## Анализ образа на уязвимости HIGH/CRITICAL (trivy)
+	mkdir -p $(BACKEND)/reports
+	test -f image.tar || docker save music-store:$(APP_VERSION) -o image.tar
+	docker run --rm -v "$(CURDIR):/work" -w /work $(TRIVY_IMAGE) image --input /work/image.tar --cache-dir /work/.trivycache --severity HIGH,CRITICAL --ignore-unfixed --format json --output /work/backend/reports/trivy.json
+	docker run --rm -v "$(CURDIR):/work" -w /work $(TRIVY_IMAGE) image --input /work/image.tar --cache-dir /work/.trivycache --skip-db-update --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+
+ci-guard: ## Защита критических файлов: сравнение с origin/main (как в CI)
+	python3 scripts/ci_guard.py
+
+release-check: ## Самопроверка скриптов выпуска на поддельном docker (без сервера)
+	bash release/selftest.sh
+
+
+# ---------- Лаб. 7: инфраструктура как код (Ansible) ----------
+.PHONY: infra-lock infra-deps infra-lint infra-check infra-apply infra-bootstrap infra-verify \
+        infra-idempotence infra-vault-init infra-vault-edit infra-vault-view
+INFRA := infra
+INFRA_ENV ?= staging
+INFRA_PLAY = cd $(INFRA) && INFRA_ENV=$(INFRA_ENV) venv/bin/ansible-playbook -i inventories/$(INFRA_ENV)/hosts.yml
+
+infra-lock: ## Зафиксировать версии Ansible и коллекций (infra/requirements*.txt, *.lock.yml)
+	PYTHON=$(PYTHON) bash $(INFRA)/scripts/lock.sh
+
+infra-deps: ## Поставить Ansible в infra/venv (версии из lock-файлов)
+	[ -f $(INFRA)/requirements.txt ] || PYTHON=$(PYTHON) bash $(INFRA)/scripts/lock.sh
+	[ -x $(INFRA)/venv/bin/python ] || $(PYTHON) -m venv $(INFRA)/venv
+	$(INFRA)/venv/bin/pip install -q -r $(INFRA)/requirements.txt
+	cd $(INFRA) && venv/bin/ansible-galaxy collection install -r requirements.lock.yml -p collections
+
+infra-lint: ## Проверка кода инфраструктуры: yamllint, ansible-lint, синтаксис, политика
+	cd $(INFRA) && venv/bin/yamllint -c .yamllint .
+	cd $(INFRA) && venv/bin/ansible-lint
+	cd $(INFRA) && venv/bin/ansible-playbook -i 'localhost,' -c local --syntax-check site.yml
+	$(INFRA)/venv/bin/python scripts/check_infra_policy.py
+
+infra-check: ## Показать, что изменится на узлах (INFRA_ENV=staging|production), ничего не меняя
+	$(INFRA_PLAY) site.yml --check --diff $(ARGS)
+
+infra-apply: ## Привести узлы к требуемому состоянию
+	$(INFRA_PLAY) site.yml $(ARGS)
+
+infra-bootstrap: ## Первая настройка чистой машины от администратора с паролем sudo (aurora)
+	$(INFRA_PLAY) site.yml -e ansible_user=aurora --ask-become-pass $(ARGS)
+
+infra-verify: ## Проверка состояния и доступности приложения без изменений
+	$(INFRA_PLAY) playbooks/verify.yml $(ARGS)
+
+infra-idempotence: ## Повторный запуск не должен ничего менять (changed=0)
+	bash $(INFRA)/scripts/idempotence.sh $(INFRA_ENV) $(ARGS)
+
+infra-vault-init: ## Создать зашифрованные секреты окружения (случайные пароли)
+	INFRA_ENV=$(INFRA_ENV) bash $(INFRA)/scripts/vault_init.sh $(INFRA_ENV)
+
+infra-vault-edit: ## Изменить зашифрованные секреты окружения
+	cd $(INFRA) && INFRA_ENV=$(INFRA_ENV) venv/bin/ansible-vault edit inventories/$(INFRA_ENV)/group_vars/all/vault.yml
+
+infra-vault-view: ## Показать зашифрованные секреты окружения
+	cd $(INFRA) && INFRA_ENV=$(INFRA_ENV) venv/bin/ansible-vault view inventories/$(INFRA_ENV)/group_vars/all/vault.yml
