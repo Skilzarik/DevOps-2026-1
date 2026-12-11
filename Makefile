@@ -22,7 +22,7 @@ lock: ## Зафиксировать точные версии зависимос
 	PYTHON=$(PYTHON) scripts/lock.sh
 
 run: ## Запустить приложение для разработки (http://localhost:8000)
-	cd $(BACKEND) && venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+	cd $(BACKEND) && venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --no-access-log
 
 test: ## Все тесты + покрытие + отчёты (backend/reports/)
 	$(WITH_TEST_ENV) cd $(BACKEND) && venv/bin/pytest
@@ -138,13 +138,30 @@ ci-guard: ## Защита критических файлов: сравнени�
 release-check: ## Самопроверка скриптов выпуска на поддельном docker (без сервера)
 	bash release/selftest.sh
 
+# ---------- Лаб. 8: наблюдаемость в контейнерном окружении ----------
+OBS_COMPOSE := $(COMPOSE) --env-file .env.observability -f compose.yaml -f docker/observability/compose.yaml
+.PHONY: observe-up observe-check observe-down
+
+observe-up: container-env ## Запустить приложение и стек Prometheus / Grafana
+	@set -e; if [ ! -s .env.observability ]; then \
+		umask 077; password=$$(openssl rand -hex 24); \
+		printf 'GRAFANA_ADMIN_PASSWORD=%s\n' "$$password" > .env.observability; \
+	fi
+	$(OBS_COMPOSE) up -d --build
+
+observe-check: ## Проверить сбор метрик, правила и доступность Grafana
+	bash docker/observability/check.sh $(OBS_COMPOSE)
+
+observe-down: ## Остановить приложение и мониторинг с сохранением данных
+	$(OBS_COMPOSE) down
+
 
 # ---------- Лаб. 7: инфраструктура как код (Ansible) ----------
 .PHONY: infra-lock infra-deps infra-lint infra-check infra-apply infra-bootstrap infra-verify \
         infra-idempotence infra-vault-init infra-vault-edit infra-vault-view
 INFRA := infra
 INFRA_ENV ?= staging
-INFRA_PLAY = cd $(INFRA) && INFRA_ENV=$(INFRA_ENV) venv/bin/ansible-playbook -i inventories/$(INFRA_ENV)/hosts.yml
+INFRA_PLAY = cd $(INFRA) && INFRA_ENV=$(INFRA_ENV) venv/bin/ansible-playbook -i inventories/$(INFRA_ENV)/hosts.yml --vault-password-file scripts/vault_pass.sh
 
 infra-lock: ## Зафиксировать версии Ansible и коллекций (infra/requirements*.txt, *.lock.yml)
 	PYTHON=$(PYTHON) bash $(INFRA)/scripts/lock.sh
